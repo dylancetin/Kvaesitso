@@ -7,6 +7,7 @@ import android.database.Cursor
 import android.os.Build
 import android.provider.ContactsContract
 import android.telephony.PhoneNumberUtils
+import android.util.Log
 import androidx.core.database.getLongOrNull
 import androidx.core.database.getStringOrNull
 import de.mm20.launcher2.ktx.distinctByEquality
@@ -30,22 +31,86 @@ internal class AndroidContactProvider(
         allowNetwork: Boolean
     ): List<Contact> {
         val results = withContext(Dispatchers.IO) {
-            val cursor = context.contentResolver.query(
+            val contactKeys = linkedMapOf<Long, String>()
+            context.contentResolver.query(
                 ContactsContract.Contacts.CONTENT_FILTER_URI.buildUpon().appendPath(query).build(),
                 arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.LOOKUP_KEY),
                 null, null, null
-            ) ?: return@withContext mutableListOf()
-            val results = mutableListOf<Contact>()
-            cursor.use {
-                val contactKeys = mutableMapOf<Long, String>()
+            )?.use {
                 while (it.moveToNext()) {
                     contactKeys[it.getLong(0)] = it.getStringOrNull(1) ?: continue
                 }
-                results.addAll(getContacts(contactKeys).take(16 - results.size))
             }
-            results
+            // The filter only matches name prefixes, and its collation keeps letters like the
+            // Turkish dotless ı apart from i (so "isik" would not find "Işık"). Add contacts whose
+            // names contain the query, ignoring case and accents of all letters.
+            if (contactKeys.size < 16) {
+                val extraIds = searchContactIdsByName(query).filter { it !in contactKeys }
+                contactKeys.putAll(getLookupKeys(extraIds.take(16 - contactKeys.size)))
+            }
+            getContacts(contactKeys).take(16)
         }
         return results
+    }
+
+    /**
+     * Ids of contacts with a raw contact whose name contains [query], ignoring case and accents.
+     */
+    private fun searchContactIdsByName(query: String): Set<Long> {
+        val proj = arrayOf(ContactsContract.RawContacts.CONTACT_ID)
+        val columns = listOf(
+            ContactsContract.RawContacts.DISPLAY_NAME_PRIMARY,
+            ContactsContract.RawContacts.DISPLAY_NAME_ALTERNATIVE,
+            ContactsContract.RawContacts.PHONETIC_NAME,
+            ContactsContract.RawContacts.SORT_KEY_PRIMARY,
+        )
+        // LIKE only ignores the case of ASCII letters (so "ismail" would not find "İsmail"),
+        // GLOB with per-letter character classes ignores case and accents of all letters.
+        val cursor = try {
+            val glob = ContactNamePattern.glob(query)
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI, proj,
+                columns.joinToString(" OR ") { "$it GLOB ?" },
+                Array(columns.size) { glob }, null
+            )
+        } catch (e: RuntimeException) {
+            // Not expected, but contacts providers may restrict the SQL they accept
+            // (IllegalArgumentException, SQLiteException).
+            Log.w("AndroidContactProvider", "GLOB query failed, falling back to LIKE", e)
+            context.contentResolver.query(
+                ContactsContract.RawContacts.CONTENT_URI, proj,
+                columns.joinToString(" OR ") { "$it LIKE ?" },
+                Array(columns.size) { "%$query%" }, null
+            )
+        } ?: return emptySet()
+        val ids = linkedSetOf<Long>()
+        cursor.use {
+            while (it.moveToNext()) {
+                it.getLongOrNull(0)?.let { id -> ids.add(id) }
+            }
+        }
+        return ids
+    }
+
+    /**
+     * Lookup keys of the given contacts, in the order of [ids]. Contacts that no longer exist are
+     * left out.
+     */
+    private fun getLookupKeys(ids: List<Long>): Map<Long, String> {
+        if (ids.isEmpty()) return emptyMap()
+        val keys = mutableMapOf<Long, String>()
+        context.contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID, ContactsContract.Contacts.LOOKUP_KEY),
+            "${ContactsContract.Contacts._ID} IN (${ids.joinToString(", ") { "?" }})",
+            ids.map { it.toString() }.toTypedArray(),
+            null
+        )?.use {
+            while (it.moveToNext()) {
+                keys[it.getLong(0)] = it.getStringOrNull(1) ?: continue
+            }
+        }
+        return ids.mapNotNull { id -> keys[id]?.let { id to it } }.toMap()
     }
 
     private fun getContacts(contactKeys: Map<Long, String>): List<Contact> {
