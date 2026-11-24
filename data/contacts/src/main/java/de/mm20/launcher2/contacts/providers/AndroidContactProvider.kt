@@ -228,7 +228,9 @@ internal class AndroidContactProvider(
                 }
 
                 ContactsContract.CommonDataKinds.Organization.CONTENT_ITEM_TYPE -> {
-                    company = dataCursor.getStringOrNull(companyColumn)
+                    if (company == null) {
+                        company = dataCursor.getStringOrNull(companyColumn)?.takeIf { it.isNotBlank() }
+                    }
                 }
 
                 else -> {
@@ -279,7 +281,8 @@ internal class AndroidContactProvider(
             emailAddresses = emailAddresses.distinct(),
             postalAddresses = postalAddresses.distinct(),
             customActions = customActions.distinct(),
-            lookupKey = lookupKey
+            lookupKey = lookupKey,
+            company = company,
         )
     }
 
